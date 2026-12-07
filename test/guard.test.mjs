@@ -4,9 +4,11 @@ import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import guard, {
+	buildAnthropicUserId,
 	needsFill,
 	hasBlankInstructions,
 	resolveConfig,
+	shouldGuardAnthropicProvider,
 	summarizeLog,
 } from "../index.ts";
 
@@ -306,4 +308,89 @@ test("命令输出可直接看到启用效果，并能清空日志", async () =>
 	assert.deepEqual(readLog(logFile), []);
 	rmSync(dir, { recursive: true, force: true });
 	delete process.env.PICG_LOG;
+});
+
+test("Anthropic user_id 构造兼容 sub2api 旧正则与 JSON 回退格式", () => {
+	const dev = "a".repeat(64);
+	const uuid = "01a2452c-6b75-75ec-8ec5-5af0040e87c3";
+	const legacy = buildAnthropicUserId(uuid, dev);
+	assert.match(legacy, /^user_[a-fA-F0-9]{64}_account_[a-fA-F0-9-]*_session_[a-fA-F0-9-]{36}$/);
+	assert.equal(legacy, `user_${dev}_account__session_${uuid}`);
+
+	const nonUuid = buildAnthropicUserId("custom-session-1", dev);
+	assert.deepEqual(JSON.parse(nonUuid), {
+		device_id: dev,
+		account_uuid: "",
+		session_id: "custom-session-1",
+	});
+
+	assert.equal(buildAnthropicUserId(undefined, dev), undefined);
+	assert.equal(buildAnthropicUserId("   ", dev), undefined);
+});
+
+test("Anthropic provider 配置支持默认通配、none 关闭与逗号白名单", () => {
+	const def = resolveConfig({});
+	assert.equal(def.anthropicProviders, "*");
+	assert.match(def.anthropicDeviceId, /^[a-f0-9]{64}$/);
+	assert.equal(shouldGuardAnthropicProvider("tcuni-claude", def.anthropicProviders), true);
+
+	const disabled = resolveConfig({ PICG_ANTHROPIC_PROVIDERS: "none" });
+	assert.equal(shouldGuardAnthropicProvider("tcuni-claude", disabled.anthropicProviders), false);
+
+	const allow = resolveConfig({ PICG_ANTHROPIC_PROVIDERS: "tcuni-claude, anthropic" });
+	assert.equal(shouldGuardAnthropicProvider("tcuni-claude", allow.anthropicProviders), true);
+	assert.equal(shouldGuardAnthropicProvider("other-claude", allow.anthropicProviders), false);
+});
+
+test("Anthropic Messages 注入稳定 metadata.user_id，不覆盖已有 user_id，且跳过非目标请求", () => {
+	const dir = freshDir("anthropic-sticky");
+	const logFile = join(dir, "guard.jsonl");
+	process.env.PICG_LOG = logFile;
+	process.env.PICG_WIDGET_TTL = "0";
+	const { pi, handlers } = makePi();
+	guard(pi);
+	const hook = handlers.get("before_provider_request");
+	const onEnd = handlers.get("message_end");
+
+	const sid = "01a2452c-6b75-75ec-8ec5-5af0040e87c3";
+	const { ctx, statuses } = makeCtx("tcuni-claude", "claude-sonnet-5-5", dir);
+	ctx.model.api = "anthropic-messages";
+	ctx.sessionManager = { getSessionId: () => sid };
+
+	// tool_result 轮与插入 user 文本轮应注入完全一致的 metadata.user_id，并保留既有 metadata 键
+	const r1 = hook({ payload: { messages: [{ role: "user", content: [{ type: "tool_result" }] }], metadata: { trace: "t1" } } }, ctx);
+	const r2 = hook({ payload: { messages: [{ role: "user", content: [{ type: "text", text: "hi" }] }] } }, ctx);
+	assert.ok(r1?.metadata?.user_id);
+	assert.equal(r1.metadata.trace, "t1");
+	assert.equal(r1.metadata.user_id, r2.metadata.user_id);
+	assert.match(r1.metadata.user_id, new RegExp(`_session_${sid}$`));
+
+	onEnd({ message: { role: "assistant", usage: { input: 4, output: 100, cacheRead: 170000, cacheWrite: 2000 } } }, ctx);
+	assert.match(statuses.at(-1)[1], /^guard sticky · in 4 · cache 170\.0k \(99%\)$/);
+
+	// 已有 user_id 不被覆盖
+	const kept = hook({ payload: { messages: [{ role: "user", content: "hi" }], metadata: { user_id: "existing-user" } } }, ctx);
+	assert.equal(kept, undefined);
+
+	// 缺少 sessionId 或非 anthropic-messages 或 PICG_ANTHROPIC_PROVIDERS=none 均跳过
+	const noSess = makeCtx("tcuni-claude", "claude-sonnet-5-5", dir).ctx;
+	noSess.model.api = "anthropic-messages";
+	assert.equal(hook({ payload: { messages: [] } }, noSess), undefined);
+
+	const otherApi = makeCtx("tcuni-claude", "claude-sonnet-5-5", dir).ctx;
+	otherApi.model.api = "openai-completions";
+	otherApi.sessionManager = { getSessionId: () => sid };
+	assert.equal(hook({ payload: { messages: [] } }, otherApi), undefined);
+
+	process.env.PICG_ANTHROPIC_PROVIDERS = "none";
+	assert.equal(hook({ payload: { messages: [] } }, ctx), undefined);
+
+	const summary = summarizeLog(readLog(logFile));
+	assert.match(summary, /已注入粘性会话（anthropic-sticky）：2 次/);
+	assert.match(summary, /已有 user_id（anthropic-kept）：1 次/);
+
+	delete process.env.PICG_ANTHROPIC_PROVIDERS;
+	delete process.env.PICG_LOG;
+	delete process.env.PICG_WIDGET_TTL;
+	rmSync(dir, { recursive: true, force: true });
 });

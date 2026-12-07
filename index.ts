@@ -18,13 +18,15 @@
  * 默认只守卫 provider 名为 `openai` 的请求；把网关配成自定义 provider 名（如 `tcuni`）时，
  * 用 `PICG_FILL_PROVIDERS` 指定白名单。
  */
+import { createHash } from "node:crypto";
 import { appendFileSync, mkdirSync, readFileSync, truncateSync } from "node:fs";
-import { homedir } from "node:os";
+import { homedir, hostname } from "node:os";
 import { dirname, join } from "node:path";
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 const DEFAULT_PROVIDERS = "openai";
+const DEFAULT_ANTHROPIC_PROVIDERS = "*";
 const DEFAULT_FILL = ".";
 const DEFAULT_MODELS = "^gpt-(\\d+)(?:\\.(\\d+))?";
 const DEFAULT_MIN_VERSION = "6.2";
@@ -35,6 +37,8 @@ const STATUS_KEY = "instructions-cache-guard";
 
 export interface GuardConfig {
 	providers: Set<string>;
+	anthropicProviders: Set<string> | "*";
+	anthropicDeviceId: string;
 	fill: string;
 	modelPattern: RegExp;
 	minVersion: [number, number];
@@ -69,6 +73,41 @@ function parseVersion(text: string): [number, number] {
 	return [Number(major) || 0, Number(minor) || 0];
 }
 
+function defaultDeviceId(): string {
+	return createHash("sha256").update(`pi-instructions-cache-guard:${hostname()}`).digest("hex");
+}
+
+function parseProviderFilter(raw: string): Set<string> | "*" {
+	const trimmed = raw.trim();
+	if (trimmed === "*") return "*";
+	if (trimmed === "none") return new Set<string>();
+	return new Set(
+		trimmed
+			.split(",")
+			.map((item) => item.trim())
+			.filter((item) => item !== ""),
+	);
+}
+
+/** 构造 sub2api ParseMetadataUserID 可识别的稳定 user_id，绑定到当前 Pi 会话。 */
+export function buildAnthropicUserId(sessionId: string | undefined, deviceId: string): string | undefined {
+	const trimmed = sessionId?.trim();
+	if (!trimmed) return undefined;
+	if (/^[a-fA-F0-9]{64}$/.test(deviceId) && /^[a-fA-F0-9-]{36}$/.test(trimmed)) {
+		return `user_${deviceId}_account__session_${trimmed}`;
+	}
+	return JSON.stringify({
+		device_id: deviceId || "pi",
+		account_uuid: "",
+		session_id: trimmed,
+	});
+}
+
+export function shouldGuardAnthropicProvider(provider: string | undefined, configured: Set<string> | "*"): boolean {
+	if (!provider) return false;
+	return configured === "*" ? true : configured.has(provider);
+}
+
 /** 从环境变量解析配置。每次请求重新求值，方便运行中调整而不用改代码。 */
 export function resolveConfig(envs: Record<string, string | undefined> = process.env): GuardConfig {
 	const providerList = env(envs, "PICG_FILL_PROVIDERS", "PI_TCUNI_FILL_PROVIDERS") ?? DEFAULT_PROVIDERS;
@@ -81,6 +120,8 @@ export function resolveConfig(envs: Record<string, string | undefined> = process
 						.map((item) => item.trim())
 						.filter((item) => item !== ""),
 				);
+	const anthropicRaw = env(envs, "PICG_ANTHROPIC_PROVIDERS") ?? DEFAULT_ANTHROPIC_PROVIDERS;
+	const anthropicDeviceId = env(envs, "PICG_ANTHROPIC_DEVICE_ID")?.trim() || defaultDeviceId();
 	const logSetting = env(envs, "PICG_LOG", "PI_TCUNI_FILL_DEBUG") ?? DEFAULT_LOG;
 	const rawDisplay = env(envs, "PICG_DISPLAY");
 	const display: Display = (env(envs, "PICG_STATUS") ?? "on") === "off"
@@ -90,6 +131,8 @@ export function resolveConfig(envs: Record<string, string | undefined> = process
 			: DEFAULT_DISPLAY;
 	return {
 		providers,
+		anthropicProviders: parseProviderFilter(anthropicRaw),
+		anthropicDeviceId,
 		fill: env(envs, "PICG_FILL", "PI_TCUNI_FILL") ?? DEFAULT_FILL,
 		modelPattern: new RegExp(env(envs, "PICG_MODELS", "PI_TCUNI_FILL_MODELS") ?? DEFAULT_MODELS),
 		minVersion: parseVersion(env(envs, "PICG_MIN_VERSION") ?? DEFAULT_MIN_VERSION),
@@ -174,12 +217,20 @@ export function summarizeLog(rows: LogRow[], logPath?: string): string {
 	}
 	const total = [...groups.values()].reduce((sum, group) => sum + group.requests, 0);
 	const lines = [`instructions-cache-guard：共 ${total} 次请求`];
-	for (const action of ["fill", "skip-filled", "skip-version"]) {
+	for (const action of ["fill", "skip-filled", "skip-version", "anthropic-sticky", "anthropic-kept"]) {
 		const group = groups.get(action);
 		if (!group) continue;
 		const avgInput = group.samples > 0 ? group.input / group.samples : Number.NaN;
 		const label =
-			action === "fill" ? "已拦截注入" : action === "skip-filled" ? "字段本已非空" : "版本未达阈值";
+			action === "fill"
+				? "已拦截注入"
+				: action === "skip-filled"
+					? "字段本已非空"
+					: action === "skip-version"
+						? "版本未达阈值"
+						: action === "anthropic-sticky"
+							? "已注入粘性会话"
+							: "已有 user_id";
 		lines.push(`  ${label}（${action}）：${group.requests} 次，输入均值 ${fmt(avgInput)}`);
 		const cold = group.samples - group.warm;
 		if (group.warm > 0) {
@@ -235,33 +286,90 @@ export default function instructionsCacheGuard(pi: ExtensionAPI): void {
 		const config = resolveConfig();
 		const provider = ctx.model?.provider;
 		const model = ctx.model?.id;
-		if (!provider || !config.providers.has(provider)) return;
-		const payload = event.payload as { input?: unknown[]; instructions?: unknown } | undefined;
-		if (!payload || !Array.isArray(payload.input)) return;
+		const api = (ctx.model as { api?: string } | undefined)?.api;
+		const payload = event.payload as
+			| { input?: unknown[]; instructions?: unknown; messages?: unknown[]; metadata?: Record<string, unknown> }
+			| undefined;
+		if (!payload) return;
 
-		const blank = hasBlankInstructions(payload.instructions);
-		const versionOk = needsFill(model, config.minVersion, config.modelPattern);
-		const action = !versionOk ? "skip-version" : blank ? "fill" : "skip-filled";
-		pending = { provider, model, action };
+		if (provider && config.providers.has(provider) && Array.isArray(payload.input)) {
+			const blank = hasBlankInstructions(payload.instructions);
+			const versionOk = needsFill(model, config.minVersion, config.modelPattern);
+			const action = !versionOk ? "skip-version" : blank ? "fill" : "skip-filled";
+			pending = { provider, model: model ?? "", action };
 
-		if (config.logPath && config.logPath !== "off") {
-			try {
-				write(config.logPath, {
-					ts: new Date().toISOString(),
-					kind: "request",
-					provider,
-					model,
-					action,
-					instructionsBefore: payload.instructions ?? null,
-					fill: action === "fill" ? config.fill : undefined,
-					inputItems: payload.input.length,
-				});
-			} catch {
-				// 日志失败不影响请求
+			if (config.logPath && config.logPath !== "off") {
+				try {
+					write(config.logPath, {
+						ts: new Date().toISOString(),
+						kind: "request",
+						provider,
+						model,
+						action,
+						instructionsBefore: payload.instructions ?? null,
+						fill: action === "fill" ? config.fill : undefined,
+						inputItems: payload.input.length,
+					});
+				} catch {
+					// 日志失败不影响请求
+				}
 			}
+			if (action !== "fill") return;
+			return { ...payload, instructions: config.fill };
 		}
-		if (action !== "fill") return;
-		return { ...payload, instructions: config.fill };
+
+		if (
+			api === "anthropic-messages" &&
+			shouldGuardAnthropicProvider(provider, config.anthropicProviders) &&
+			Array.isArray(payload.messages)
+		) {
+			const meta =
+				payload.metadata && typeof payload.metadata === "object" && !Array.isArray(payload.metadata)
+					? payload.metadata
+					: undefined;
+			if (typeof meta?.user_id === "string" && meta.user_id.trim() !== "") {
+				pending = { provider: provider!, model: model ?? "", action: "anthropic-kept" };
+				if (config.logPath && config.logPath !== "off") {
+					try {
+						write(config.logPath, {
+							ts: new Date().toISOString(),
+							kind: "request",
+							provider,
+							model,
+							action: "anthropic-kept",
+						});
+					} catch {
+						// 日志失败不影响请求
+					}
+				}
+				return;
+			}
+			const sessionId = (ctx as { sessionManager?: { getSessionId?: () => string | undefined } }).sessionManager?.getSessionId?.();
+			const userId = buildAnthropicUserId(sessionId, config.anthropicDeviceId);
+			if (!userId) return;
+			pending = { provider: provider!, model: model ?? "", action: "anthropic-sticky" };
+			if (config.logPath && config.logPath !== "off") {
+				try {
+					write(config.logPath, {
+						ts: new Date().toISOString(),
+						kind: "request",
+						provider,
+						model,
+						action: "anthropic-sticky",
+						sessionId,
+					});
+				} catch {
+					// 日志失败不影响请求
+				}
+			}
+			return {
+				...payload,
+				metadata: {
+					...(meta ?? {}),
+					user_id: userId,
+				},
+			};
+		}
 	});
 
 	pi.on("message_end", (event, ctx) => {
@@ -276,6 +384,9 @@ export default function instructionsCacheGuard(pi: ExtensionAPI): void {
 		const usage = message.usage;
 		const input = usage.input ?? 0;
 		const cacheRead = usage.cacheRead ?? 0;
+		const cacheWrite = usage.cacheWrite ?? 0;
+		const isAnthropic = current.action === "anthropic-sticky" || current.action === "anthropic-kept";
+		const hitRate = pct(cacheRead, isAnthropic ? cacheRead + input + cacheWrite : cacheRead + input);
 		if (config.logPath && config.logPath !== "off") {
 			try {
 				write(config.logPath, {
@@ -287,16 +398,23 @@ export default function instructionsCacheGuard(pi: ExtensionAPI): void {
 					input,
 					output: usage.output ?? 0,
 					cacheRead,
-					cacheWrite: usage.cacheWrite ?? 0,
-					cacheHitRate: pct(cacheRead, cacheRead + input),
+					cacheWrite,
+					cacheHitRate: hitRate,
 				});
 			} catch {
 				// 日志失败不影响会话
 			}
 		}
 		if (config.display === "off") return;
-		const label = current.action === "fill" ? "fill" : current.action === "skip-version" ? "skip" : "kept";
-		const text = `guard ${label} · in ${fmt(input)} · cache ${fmt(cacheRead)} (${pct(cacheRead, cacheRead + input)})`;
+		const label =
+			current.action === "fill"
+				? "fill"
+				: current.action === "skip-version"
+					? "skip"
+					: current.action === "anthropic-sticky"
+						? "sticky"
+						: "kept";
+		const text = `guard ${label} · in ${fmt(input)} · cache ${fmt(cacheRead)} (${hitRate})`;
 		// 自定义 footer 扩展（如 pi-grok-theme）会按优先级丢弃第三方状态，窄终端下 footer 可能看不到，
 		// 因此默认同时写一份 widget；widget 在编辑器上方，不受 footer 挤占影响。
 		const uiResult: Record<string, string> = { display: config.display };

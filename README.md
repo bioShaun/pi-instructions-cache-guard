@@ -115,6 +115,14 @@ pi install ./pi-instructions-cache-guard
 | `PICG_WIDGET_TTL` | `10000` | widget 自动消失的毫秒数，`0` 表示常驻 |
 | `PICG_STATUS` | `on` | 设为 `off` 等同于 `PICG_DISPLAY=off`（旧名字，保留兼容） |
 | `PICG_DEBUG` | `0` | 设为 `1` 时把每次 UI 调用结果写进日志（`kind:"ui"`），排查状态行不显示 |
+| `PICG_ANTHROPIC_PROVIDERS` | `*` | 对 `anthropic-messages` 注入 `metadata.user_id` 的 provider 白名单（`*` 表示全部，逗号分隔或 `none` 禁用） |
+| `PICG_ANTHROPIC_DEVICE_ID` | 主机名 sha256 | 构造 Anthropic `metadata.user_id` 所用的 64 位设备标识 |
+
+## Anthropic 粘性会话（兼容 `sub2api` `v0.2.27`）
+
+在 `sub2api v0.2.27` 的 `/v1/messages` 调度中，`GenerateSessionHash` **不读取 `x-session-id` 请求头**，而是按 `metadata.user_id` → 带 `cache_control: {type: "ephemeral"}` 的消息文本 → `system` 顺序计算粘性哈希。Pi 在插入 `user` 消息或扩展 `custom_message` 时，末条消息带文本且挂有 `cache_control`，会导致哈希临时切到另一账号并引发整段缓存重建。
+
+当请求满足 `ctx.model.api === "anthropic-messages"`、命中 `PICG_ANTHROPIC_PROVIDERS`、且未自带 `metadata.user_id` 时，本扩展根据当前 `sessionId` 注入稳定的 `metadata.user_id`（UUID 会话使用 `user_<64hex>_account__session_<uuid>`，其余回退为 JSON 格式），使整条会话稳定锁定同一上游账号。
 
 把网关配成自定义 provider 名（例如 `tcuni`）时，需要显式指定白名单，否则不会生效：
 
