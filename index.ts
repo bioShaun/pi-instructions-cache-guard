@@ -1,10 +1,11 @@
 /**
  * pi-instructions-cache-guard：阻止 Responses 网关注入默认 instructions，保住 OpenAI 系模型的 prompt cache。
  *
- * 背景：GPT-6.2 起，顶层 `instructions` 不参与 prompt cache。像 sub2api 这类网关在
- * `instructions` 去除空白后为空时，会注入数万字符的默认 Codex 指令，这段内容于是每轮
- * 都按未缓存输入计费。Pi 的 `openai-responses` 本来就把系统提示词放在 `input` 首条
+ * 背景：GPT-6.2 起，顶层 `instructions` 不参与 prompt cache。未修复的 sub2api（< v0.2.30）
+ * 及其他网关在 `instructions` 去除空白后为空时，会注入数万字符的默认 Codex 指令，这段内容
+ * 于是每轮都按未缓存输入计费。Pi 的 `openai-responses` 本来就把系统提示词放在 `input` 首条
  * `developer` 消息里，所以只需让该字段非空即可阻止注入，正文继续留在可缓存的位置。
+ * sub2api v0.2.30 已修复该问题，升级后无需再启用本扩展。
  *
  * Public API:
  * - default：Pi 扩展入口，注册 `before_provider_request`、`message_end` 与 `/instructions-guard` 命令

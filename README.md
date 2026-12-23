@@ -2,9 +2,11 @@
 
 阻止 OpenAI Responses 网关在 `instructions` 为空时注入自己的默认指令，从而保住 GPT-6.2 及以上的 prompt cache。
 
+> **上游状态（2026-12-23）**：sub2api v0.2.30 已修复该问题。直连网关、省略顶层 `instructions` 实测（[Wei-Shaw/sub2api#8930](https://github.com/Wei-Shaw/sub2api/issues/8930#issuecomment-7972211435)）：首条 `developer` 消息时第 2/3 次请求命中 4,352 / 4,700 tok（92.6%），首条 `system` 消息时命中 3,840 / 4,026 tok（95.4%），短请求不再注入约 5.4k 默认指令。升级到 v0.2.30+ 的 sub2api 不再需要本扩展，可直接移除或设 `PICG_FILL_PROVIDERS=none`；旧版 sub2api 及其他仍会注入 `instructions` 的网关仍可继续使用。
+
 ## 问题
 
-从 GPT-6.2 起，Responses 请求的顶层 `instructions` **不参与 prompt cache**。Pi 的 `openai-responses` 实现本来就不发这个字段（系统提示词放在 `input` 首条 `developer` 消息里，可正常缓存），于是中间层的网关就能把一份本来可缓存的请求变成不可缓存：
+以下行为针对未修复的网关（如 sub2api < v0.2.30）。从 GPT-6.2 起，Responses 请求的顶层 `instructions` **不参与 prompt cache**。Pi 的 `openai-responses` 实现本来就不发这个字段（系统提示词放在 `input` 首条 `developer` 消息里，可正常缓存），于是中间层的网关就能把一份本来可缓存的请求变成不可缓存：
 
 ```
   Pi
