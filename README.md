@@ -2,7 +2,7 @@
 
 阻止 OpenAI Responses 网关在 `instructions` 为空时注入自己的默认指令，从而保住 GPT-6.2 及以上的 prompt cache。
 
-> **上游状态（2026-12-23）**：sub2api v0.2.30 已修复该问题。直连网关、省略顶层 `instructions` 实测（[Wei-Shaw/sub2api#8930](https://github.com/Wei-Shaw/sub2api/issues/8930#issuecomment-7972211435)）：首条 `developer` 消息时第 2/3 次请求命中 4,352 / 4,700 tok（92.6%），首条 `system` 消息时命中 3,840 / 4,026 tok（95.4%），短请求不再注入约 5.4k 默认指令。升级到 v0.2.30+ 的 sub2api 不再需要本扩展，可直接移除或设 `PICG_FILL_PROVIDERS=none`；旧版 sub2api 及其他仍会注入 `instructions` 的网关仍可继续使用。
+> **上游状态（2026-12-23）**：sub2api v0.2.30 已修复该问题。直连网关、省略顶层 `instructions` 实测（[Wei-Shaw/sub2api#8930](https://github.com/Wei-Shaw/sub2api/issues/8930#issuecomment-7972211435)）：首条 `developer` 消息时第 2/3 次请求命中 4,352 / 4,700 tok（92.6%），首条 `system` 消息时命中 3,840 / 4,026 tok（95.4%），短请求不再注入约 5.4k 默认指令。升级到 v0.2.30+ 的 sub2api 后，instructions 注入这一项不再需要本扩展：可以设 `PICG_FILL_PROVIDERS=none` 只关掉这项。直接移除扩展会同时去掉下面的 Anthropic 粘性会话（`metadata.user_id`）注入，仍依赖它的话不要移除。旧版 sub2api 及其他仍会注入 `instructions` 的网关仍可继续使用。
 
 ## 问题
 
