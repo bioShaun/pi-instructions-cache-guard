@@ -1,7 +1,7 @@
 {
   "name": "pi-instructions-cache-guard",
   "version": "0.1.0",
-  "description": "Stop Responses gateways from injecting default instructions, so the system prompt keeps hitting prompt cache on GPT-6.2+",
+  "description": "Pi extension: Anthropic sticky sessions via metadata.user_id (default), plus an optional GPT-6.2+ instructions cache guard",
   "type": "module",
   "license": "MIT",
   "repository": {
@@ -25,6 +25,8 @@
     "openai-responses",
     "prompt-cache",
     "gpt-6.2",
+    "anthropic",
+    "sticky-session",
     "sub2api"
   ],
   "engines": {

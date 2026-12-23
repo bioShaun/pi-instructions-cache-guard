@@ -85,11 +85,13 @@ test("空白判定与 sub2api 的 trim 语义一致", () => {
 	assert.equal(hasBlankInstructions("You are helpful"), false);
 });
 
-test("配置项默认值只守卫 openai，并兼容旧环境变量", () => {
+test("配置项默认关闭 instructions 拦截、默认开启 Anthropic 粘性会话，并兼容旧环境变量", () => {
 	const cfg = resolveConfig({});
-	assert.deepEqual([...cfg.providers], ["openai"]);
+	assert.equal(cfg.providers.size, 0, "instructions 拦截默认关闭");
+	assert.equal(cfg.anthropicProviders, "*");
 	assert.equal(cfg.fill, ".");
 	assert.deepEqual(cfg.minVersion, [6, 2]);
+	assert.deepEqual([...resolveConfig({ PICG_FILL_PROVIDERS: "openai" }).providers], ["openai"]);
 	assert.equal(resolveConfig({ PICG_FILL_PROVIDERS: "none" }).providers.size, 0);
 	assert.equal(resolveConfig({ PI_TCUNI_FILL: "N/A" }).fill, "N/A");
 	assert.equal(cfg.display, "both");
@@ -105,7 +107,7 @@ test("自定义 provider 白名单可用环境变量覆盖默认值", () => {
 	assert.deepEqual([...cfg.providers].sort(), ["tcuni", "tcuni-luna"]);
 });
 
-test("6.2 遇到空 instructions 时补哨兵，其余请求原样放行", () => {
+test("默认不改写 instructions；显式开启后 6.2 遇到空 instructions 时补哨兵", () => {
 	const dir = freshDir("fill");
 	const logFile = join(dir, "guard.jsonl");
 	process.env.PICG_LOG = logFile;
@@ -114,6 +116,10 @@ test("6.2 遇到空 instructions 时补哨兵，其余请求原样放行", () =>
 	const hook = handlers.get("before_provider_request");
 	const payload = { input: [{ role: "developer" }], model: "gpt-6.2-sol" };
 
+	const { ctx: defaultOff } = makeCtx("openai", "gpt-6.2-sol", dir);
+	assert.equal(hook({ payload }, defaultOff), undefined, "默认不应改写 instructions");
+
+	process.env.PICG_FILL_PROVIDERS = "openai";
 	const { ctx } = makeCtx("openai", "gpt-6.2-sol", dir);
 	assert.equal(hook({ payload }, ctx).instructions, ".");
 
@@ -126,6 +132,7 @@ test("6.2 遇到空 instructions 时补哨兵，其余请求原样放行", () =>
 	const { ctx: filled } = makeCtx("openai", "gpt-6.2-sol", dir);
 	assert.equal(hook({ payload: { ...payload, instructions: "hi" } }, filled), undefined);
 
+	delete process.env.PICG_FILL_PROVIDERS;
 	rmSync(dir, { recursive: true, force: true });
 });
 
@@ -133,6 +140,7 @@ test("请求与用量都写入日志，并把效果显示在 footer", () => {
 	const dir = freshDir("log");
 	const logFile = join(dir, "guard.jsonl");
 	process.env.PICG_LOG = logFile;
+	process.env.PICG_FILL_PROVIDERS = "openai";
 	const { pi, handlers } = makePi();
 	guard(pi);
 	process.env.PICG_WIDGET_TTL = "0";
@@ -163,12 +171,14 @@ test("请求与用量都写入日志，并把效果显示在 footer", () => {
 	assert.match(statuses.at(-1)[1], /fill/);
 	assert.match(statuses.at(-1)[1], /4\.8k/);
 	assert.match(widgets.at(-1)[1][0], /guard fill/, "widget 与 footer 应显示同一行");
+	delete process.env.PICG_FILL_PROVIDERS;
 	delete process.env.PICG_WIDGET_TTL;
 });
 
 test("display=status 时只写 footer，display=off 时都不写", () => {
 	const dir = freshDir("display");
 	process.env.PICG_LOG = "off";
+	process.env.PICG_FILL_PROVIDERS = "openai";
 	const { pi, handlers } = makePi();
 	guard(pi);
 	const payload = { payload: { input: [{ role: "developer" }] } };
@@ -189,6 +199,7 @@ test("display=status 时只写 footer，display=off 时都不写", () => {
 	assert.equal(none.widgets.length, 0);
 
 	delete process.env.PICG_DISPLAY;
+	delete process.env.PICG_FILL_PROVIDERS;
 	rmSync(dir, { recursive: true, force: true });
 });
 
@@ -198,6 +209,7 @@ test("display=notify 改用通知展示，PICG_DEBUG 记录 UI 调用结果", ()
 	process.env.PICG_LOG = logFile;
 	process.env.PICG_DISPLAY = "notify";
 	process.env.PICG_DEBUG = "1";
+	process.env.PICG_FILL_PROVIDERS = "openai";
 	const { pi, handlers } = makePi();
 	guard(pi);
 	const { ctx, notes, statuses, widgets } = makeCtx("openai", "gpt-6.2-sol", dir);
@@ -219,6 +231,7 @@ test("display=notify 改用通知展示，PICG_DEBUG 记录 UI 调用结果", ()
 
 	delete process.env.PICG_DEBUG;
 	delete process.env.PICG_DISPLAY;
+	delete process.env.PICG_FILL_PROVIDERS;
 	delete process.env.PICG_LOG;
 	rmSync(dir, { recursive: true, force: true });
 });

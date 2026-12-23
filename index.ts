@@ -1,11 +1,15 @@
 /**
- * pi-instructions-cache-guard：阻止 Responses 网关注入默认 instructions，保住 OpenAI 系模型的 prompt cache。
+ * pi-instructions-cache-guard：Pi 扩展，提供两项功能：
+ * 1. Anthropic 粘性会话（默认启用）：为 anthropic-messages 请求注入稳定的 metadata.user_id，
+ *    让 sub2api 等网关把整条会话锁定到同一上游账号，避免缓存前缀重建。
+ * 2. instructions 拦截（默认关闭）：阻止未修复的 Responses 网关注入默认 instructions，
+ *    保住 GPT-6.2+ 的 prompt cache。
  *
  * 背景：GPT-6.2 起，顶层 `instructions` 不参与 prompt cache。未修复的 sub2api（< v0.2.30）
  * 及其他网关在 `instructions` 去除空白后为空时，会注入数万字符的默认 Codex 指令，这段内容
  * 于是每轮都按未缓存输入计费。Pi 的 `openai-responses` 本来就把系统提示词放在 `input` 首条
  * `developer` 消息里，所以只需让该字段非空即可阻止注入，正文继续留在可缓存的位置。
- * sub2api v0.2.30 已修复该问题，升级后无需再启用本扩展。
+ * sub2api v0.2.30 已修复该问题，因此该功能默认关闭。
  *
  * Public API:
  * - default：Pi 扩展入口，注册 `before_provider_request`、`message_end` 与 `/instructions-guard` 命令
@@ -16,8 +20,9 @@
  * - Pi 扩展钩子 `before_provider_request`（改写请求体）、`message_end`（读取 usage）
  * - sub2api `applyInstructions`（trim 后为空即注入）、OpenAI Responses 缓存行为
  *
- * 默认只守卫 provider 名为 `openai` 的请求；把网关配成自定义 provider 名（如 `tcuni`）时，
- * 用 `PICG_FILL_PROVIDERS` 指定白名单。
+ * 默认关闭 instructions 拦截（sub2api v0.2.30+ 已修复该问题）；需要兼容旧网关时用
+ * `PICG_FILL_PROVIDERS` 显式指定 provider 白名单（如 `openai` 或自定义 provider 名）。
+ * 默认启用 Anthropic 粘性会话（注入 `metadata.user_id`）。
  */
 import { createHash } from "node:crypto";
 import { appendFileSync, mkdirSync, readFileSync, truncateSync } from "node:fs";
@@ -26,7 +31,7 @@ import { dirname, join } from "node:path";
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
-const DEFAULT_PROVIDERS = "openai";
+const DEFAULT_PROVIDERS = "none";
 const DEFAULT_ANTHROPIC_PROVIDERS = "*";
 const DEFAULT_FILL = ".";
 const DEFAULT_MODELS = "^gpt-(\\d+)(?:\\.(\\d+))?";
@@ -463,7 +468,7 @@ export default function instructionsCacheGuard(pi: ExtensionAPI): void {
 	});
 
 	pi.registerCommand("instructions-guard", {
-		description: "查看 instructions 注入拦截的统计；/instructions-guard clear 清空日志",
+		description: "查看 instructions 拦截 / 粘性会话统计；/instructions-guard clear 清空日志",
 		handler: async (args, ctx) => {
 			const config = resolveConfig();
 			if (!config.logPath || config.logPath === "off") {
